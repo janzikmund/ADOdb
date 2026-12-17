@@ -158,7 +158,15 @@ class ADODB_firebird extends ADOConnection {
 	var $metaColumnsSQL = "select lower(a.rdb\$field_name), a.rdb\$null_flag, a.rdb\$default_source, b.rdb\$field_length, b.rdb\$field_scale, b.rdb\$field_sub_type, b.rdb\$field_precision, b.rdb\$field_type from rdb\$relation_fields a, rdb\$fields b where a.rdb\$field_source = b.rdb\$field_name and a.rdb\$relation_name = '%s' order by a.rdb\$field_position asc";
 	//OPN STUFF end
 
-	public $_genSeqSQL = "CREATE SEQUENCE %s START WITH %s";
+	/**
+	 * The sequence is created without START WITH, whose meaning changed between
+	 * Firebird 3 (sets the current value) and Firebird 4 (sets the next value);
+	 * the current value is then set with SET GENERATOR, which behaves the same
+	 * on all versions (see createSequence()).
+	 */
+	public $_genSeqSQL = "CREATE SEQUENCE %s";
+
+	public $_setSeqSQL = "SET GENERATOR %s TO %s";
 
 	public $_dropSeqSQL = "DROP SEQUENCE %s";
 
@@ -990,8 +998,13 @@ class ADODB_firebird extends ADOConnection {
 	 */
 	public function createSequence($seqname='adodbseq', $startID = 1)
 	{
-		$sql = sprintf($this->_genSeqSQL,$seqname,$startID);
-		return $this->execute($sql);
+		$ok = $this->execute(sprintf($this->_genSeqSQL, $seqname));
+		if ($ok && $startID != 1) {
+			// A new sequence's current value is 0, so the first value
+			// generated is 1; adjust the current value for other start ids.
+			$ok = $this->execute(sprintf($this->_setSeqSQL, $seqname, (int)$startID - 1));
+		}
+		return $ok;
 	}
 
 	/**
@@ -1009,7 +1022,7 @@ class ADODB_firebird extends ADOConnection {
 		$getnext = ("SELECT Gen_ID($seqname,1) FROM RDB\$DATABASE");
 		$rs = @$this->Execute($getnext);
 		if (!$rs) {
-			$this->Execute("CREATE SEQUENCE $seqname START WITH $startID");
+			$this->createSequence($seqname, $startID);
 			$rs = $this->Execute($getnext);
 		}
 		if ($rs && !$rs->EOF) {
