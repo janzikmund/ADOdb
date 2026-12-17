@@ -54,6 +54,92 @@ class ADODB_firebird extends ADOConnection {
 	var $_transactionID;
 
 	/**
+	 * Prepared statements, indexed by the resource id of the statement returned
+	 * by prepare(): array('context' => string, 'stmt' => resource).
+	 *
+	 * A Firebird statement is bound to the transaction it was prepared in and
+	 * becomes unusable once that transaction ends, so a statement returned by
+	 * {@see prepare()} is transparently re-prepared when it is executed in
+	 * another transaction (see {@see _getPreparedStatement()}). 'context'
+	 * identifies the transaction the cached 'stmt' was prepared in. Entries
+	 * are kept until the connection is closed.
+	 *
+	 * @var array
+	 */
+	private $preparedStatements = array();
+
+	/**
+	 * The transaction statements are executed in while in autocommit mode.
+	 *
+	 * The driver does not use the extension's default transaction (which is
+	 * shared by every connection object using the same link, and whose
+	 * isolation can only be configured globally): it starts its own, with the
+	 * mode set through setTransactionMode(), commits it after every data
+	 * modification and keeps it open across SELECTs while native result sets
+	 * are being read.
+	 *
+	 * @var resource|false
+	 */
+	protected $autoTransactionID = false;
+
+	/**
+	 * Set when a rollback of the autocommit transaction failed: its content is
+	 * then unknown (it may hold the partial work of a failed statement), so
+	 * it must not be used or committed any more. Cleared by a successful
+	 * rollback (rollbackTrans(), closing the failed recordset, close()).
+	 *
+	 * @var bool
+	 */
+	private $autoTransactionFailed = false;
+
+	/**
+	 * Error reported by the failed rollback: array(code, message).
+	 *
+	 * @var array
+	 */
+	private $autoTransactionError = array(0, '');
+
+	/**
+	 * Number of native result sets still open on the autocommit transaction.
+	 * While it is greater than zero the transaction is committed with retain
+	 * (see {@see _commitAutoTransaction()}) so that their cursors survive.
+	 *
+	 * @var int
+	 */
+	protected $openResults = 0;
+
+	/**
+	 * Affected rows of the last executed statement, read before the
+	 * autocommit transaction is committed (the transaction resource is
+	 * released by the commit).
+	 *
+	 * @var int|false
+	 */
+	private $lastAffectedRows = false;
+
+	/**
+	 * Transaction a result set returned by _query() belongs to, and whether
+	 * the autocommit transaction must be committed when that result set is
+	 * closed (rows are produced by a data-modifying statement, e.g. EXECUTE
+	 * BLOCK ... SUSPEND, which keeps running while rows are fetched).
+	 * Read by ADORecordset_firebird::_initrs().
+	 *
+	 * @var array array(resource|false $trans, bool $autocommit, bool $commitOnClose)
+	 */
+	private $lastResultInfo = array(false, false, false);
+
+	/**
+	 * Set when the result set produced by the last execute() call failed
+	 * after ADOConnection::_Execute() obtained it: an error while fetching
+	 * its rows, or a failed commit when it was closed. execute() then returns
+	 * false, as the result set may have been materialised and closed within
+	 * _Execute() already.
+	 *
+	 * @var bool
+	 */
+	private $lastResultFailed = false;
+
+	/**
 	 * Number of ADODB_firebird objects using each link resource, indexed by
 	 * resource id.
 	 *
@@ -142,6 +228,274 @@ class ADODB_firebird extends ADOConnection {
 	}
 
 	/**
+	 * Returns the autocommit transaction, starting it if necessary.
+	 *
+	 * @return resource|false
+	 */
+	private function _autoTransaction()
+	{
+		if ($this->autoTransactionFailed && is_resource($this->autoTransactionID)) {
+			$this->_reportAutoTransactionFailed();
+			return false;
+		}
+		if (!is_resource($this->autoTransactionID)) {
+			$this->autoTransactionID = @fbird_trans($this->_transmode, $this->_connectionID);
+			$this->openResults = 0;
+			if (!$this->autoTransactionID) {
+				$this->_handleError();
+				$this->autoTransactionID = false;
+				return false;
+			}
+		}
+		return $this->autoTransactionID;
+	}
+
+	/**
+	 * Returns the transaction statements (and blob operations) currently run
+	 * in: the explicit one started by beginTrans(), or the autocommit one.
+	 *
+	 * @return resource|false
+	 */
+	private function _currentTransaction()
+	{
+		if (!$this->autoCommit && is_resource($this->_transactionID)) {
+			return $this->_transactionID;
+		}
+		return $this->_autoTransaction();
+	}
+
+	/**
+	 * Commits the autocommit transaction.
+	 *
+	 * If native result sets are still open on it, their cursors would be
+	 * closed by a full commit, so the transaction is committed with retain
+	 * instead: the changes become durable while the transaction (its cursors,
+	 * and the statements prepared in it) stays valid. Otherwise the
+	 * transaction is ended; the next autocommit statement starts a new one.
+	 *
+	 * If the commit fails, the pending work (which the caller is told has
+	 * failed) is rolled back so that a later commit cannot confirm it; the
+	 * error reported through errorNo()/errorMsg() is the commit's. A
+	 * transaction whose rollback failed is never committed.
+	 *
+	 * @param bool $force End the transaction even if result sets are open.
+	 *
+	 * @return bool
+	 */
+	protected function _commitAutoTransaction($force = false)
+	{
+		if (!is_resource($this->autoTransactionID)) {
+			return true;
+		}
+		if ($this->autoTransactionFailed) {
+			$this->_reportAutoTransactionFailed();
+			return false;
+		}
+		if (!$force && $this->openResults > 0) {
+			if ($this->_fbirdCommit($this->autoTransactionID, true)) {
+				return true;
+			}
+		} elseif ($this->_fbirdCommit($this->autoTransactionID, false)) {
+			$this->autoTransactionID = false;
+			$this->openResults = 0;
+			return true;
+		}
+
+		// Commit failed: report it, and discard the pending work
+		$this->_handleError();
+		$error = array($this->_errorCode, $this->_errorMsg);
+		$this->_rollbackAutoTransaction($force);
+		list($this->_errorCode, $this->_errorMsg) = $error;
+		return false;
+	}
+
+	/**
+	 * Commits through the extension. Tests override this boundary to fail
+	 * before a native commit, leaving pending work for the normal recovery
+	 * path in _commitAutoTransaction().
+	 *
+	 * @param resource $trans
+	 * @param bool     $retain Keep the transaction and its native cursors.
+	 *
+	 * @return bool
+	 */
+	protected function _fbirdCommit($trans, $retain)
+	{
+		return $retain ? (bool)@fbird_commit_ret($trans) : (bool)@fbird_commit($trans);
+	}
+
+	/**
+	 * Rolls back the autocommit transaction (with retain if native result sets
+	 * are still open on it, see _commitAutoTransaction()).
+	 *
+	 * A failed rollback leaves the transaction in an unknown state: it is
+	 * marked as failed and refused by _autoTransaction() and
+	 * _commitAutoTransaction() until a rollback succeeds.
+	 *
+	 * @param bool $force End the transaction even if result sets are open.
+	 *
+	 * @return bool
+	 */
+	private function _rollbackAutoTransaction($force = false)
+	{
+		if (!is_resource($this->autoTransactionID)) {
+			return true;
+		}
+		$retain = !$force && $this->openResults > 0;
+		if (!$this->_fbirdRollback($this->autoTransactionID, $retain)) {
+			$this->autoTransactionFailed = true;
+			$code = fbird_errcode();
+			$msg = fbird_errmsg();
+			$this->autoTransactionError = array($code ?: -1, $msg ?: 'rollback failed');
+			return false;
+		}
+		$this->autoTransactionFailed = false;
+		if (!$retain) {
+			$this->autoTransactionID = false;
+			$this->openResults = 0;
+		}
+		return true;
+	}
+
+	/**
+	 * Rolls back a transaction through the extension. Isolated so that tests
+	 * can simulate a failure of the native call.
+	 *
+	 * @param resource $trans
+	 * @param bool     $retain Roll back with retain (keep the transaction).
+	 *
+	 * @return bool
+	 */
+	protected function _fbirdRollback($trans, $retain)
+	{
+		return $retain ? (bool)@fbird_rollback_ret($trans) : (bool)@fbird_rollback($trans);
+	}
+
+	/**
+	 * Sets the error state to describe the unusable autocommit transaction.
+	 *
+	 * @return void
+	 */
+	private function _reportAutoTransactionFailed()
+	{
+		$this->_errorCode = $this->autoTransactionError[0];
+		$this->_errorMsg = 'The autocommit transaction could not be rolled back after a failed'
+			. ' statement and cannot be used until it is rolled back (rollbackTrans())'
+			. ' or the connection is closed: ' . $this->autoTransactionError[1];
+	}
+
+	/**
+	 * Invokes the ADOdb error handler (raiseErrorFn), if one is set, for an
+	 * error that occurred outside ADOConnection::_Execute(): while fetching
+	 * rows or when committing on close. Call _handleError() first.
+	 *
+	 * @param string       $function 'FETCH' or 'CLOSE'
+	 * @param string|false $sql      Statement concerned, if any
+	 *
+	 * @return void
+	 */
+	private function _raiseError($function, $sql = false)
+	{
+		if ($fn = $this->raiseErrorFn) {
+			$fn($this->databaseType, $function, $this->ErrorNo(), $this->ErrorMsg(), $sql, false, $this);
+		}
+	}
+
+	/**
+	 * Called by ADORecordset_firebird when fetching a row fails.
+	 *
+	 * Records the error, so that errorNo()/errorMsg() report it, marks the
+	 * result set of the current execute() call as failed and invokes the
+	 * ADOdb error handler. If the statement modifies data, the work it did
+	 * in the autocommit transaction is rolled back right away (with retain,
+	 * as its own cursor is still open), so that no later commit (another
+	 * statement, Close() of the connection) can confirm it, whenever the
+	 * recordset is closed.
+	 *
+	 * @param string $sql         Statement being fetched
+	 * @param int    $autoTransId Resource id of the autocommit transaction
+	 *                            the result set was opened on, 0 for an
+	 *                            explicit transaction
+	 * @param bool   $modifies    Whether the statement modifies data
+	 *
+	 * @return void
+	 */
+	public function _fetchFailed($sql, $autoTransId = 0, $modifies = false)
+	{
+		$this->_handleError();
+		$this->lastResultFailed = true;
+		if ($modifies && $autoTransId && is_resource($this->autoTransactionID)
+			&& $autoTransId === (int)$this->autoTransactionID
+		) {
+			// The statement's error is the one reported; a failed rollback
+			// marks the transaction as unusable (see _rollbackAutoTransaction())
+			$error = array($this->_errorCode, $this->_errorMsg);
+			$this->_rollbackAutoTransaction();
+			list($this->_errorCode, $this->_errorMsg) = $error;
+		}
+		// Last: the handler may throw
+		$this->_raiseError('FETCH', $sql);
+	}
+
+	/**
+	 * Called by ADORecordset_firebird when a native result set is released.
+	 *
+	 * For a data-modifying statement, the work done while its rows were being
+	 * fetched (code after a SUSPEND in an EXECUTE BLOCK) is committed here;
+	 * if fetching failed it is rolled back instead, as Firebird keeps the
+	 * changes made before the failing row.
+	 *
+	 * @param int    $autoTransId   Resource id of the autocommit transaction
+	 *                              the result set was opened on (0 if it was
+	 *                              opened in an explicit transaction).
+	 * @param bool   $commitOnClose Whether the statement modifies data.
+	 * @param bool   $fetchFailed   Whether fetching its rows failed.
+	 * @param string $sql           Statement, for error reporting.
+	 *
+	 * @return bool false if the final commit failed
+	 */
+	public function _releaseResult($autoTransId, $commitOnClose, $fetchFailed = false, $sql = false)
+	{
+		if (!$autoTransId || !is_resource($this->autoTransactionID)
+			|| $autoTransId !== (int)$this->autoTransactionID
+		) {
+			return true;
+		}
+		if ($this->openResults > 0) {
+			$this->openResults--;
+		}
+		if (!$commitOnClose) {
+			return true;
+		}
+		if ($fetchFailed) {
+			// Rolled back when the error occurred (_fetchFailed()); end the
+			// transaction if nothing else depends on it
+			if ($this->openResults == 0) {
+				$this->_rollbackAutoTransaction();
+			}
+			return true;
+		}
+		if (!$this->_commitAutoTransaction()) {
+			$this->lastResultFailed = true;
+			// Last: the handler may throw
+			$this->_raiseError('CLOSE', $sql);
+			return false;
+		}
+		return true;
+	}
+
+	/**
+	 * Information about the result set returned by the last _query() call,
+	 * for ADORecordset_firebird::_initrs().
+	 *
+	 * @return array array(resource|false $trans, bool $autocommit, bool $commitOnClose)
+	 */
+	public function _lastResultInfo()
+	{
+		return $this->lastResultInfo;
+	}
+
+	/**
 	 * Converts a strftime()-style format string to PHP date() rules.
 	 *
 	 * php-firebird 6.1+ interprets the ibase.dateformat, ibase.timeformat and
@@ -218,25 +572,54 @@ class ADODB_firebird extends ADOConnection {
 	}
 
 	/**
-	 * Sets the isolation level of a transaction.
+	 * Sets the transaction parameters used by this connection.
 	 *
-	 * The default behavior is a more practical IBASE_WAIT | IBASE_REC_VERSION | IBASE_COMMITTED
-	 * instead of IBASE_DEFAULT
+	 * The mode applies to explicit transactions (beginTrans()) and to the
+	 * transaction autocommit statements are executed in. It only affects
+	 * this connection object. The default is IBASE_WAIT | IBASE_REC_VERSION |
+	 * IBASE_COMMITTED (read committed), a more practical choice than the
+	 * extension's IBASE_DEFAULT (snapshot).
 	 *
 	 * @link https://adodb.org/dokuwiki/doku.php?id=v5:reference:connection:settransactionmode
 	 *
-	 * @param string $transaction_mode The transaction mode to set.
+	 * @param string|int $transaction_mode Either a combination of the
+	 *                                     extension's IBASE_* transaction
+	 *                                     flags, or one of the ADOdb names
+	 *                                     'READ UNCOMMITTED', 'READ COMMITTED',
+	 *                                     'REPEATABLE READ', 'SERIALIZABLE'.
+	 *                                     Empty for the default.
 	 *
 	 * @return void
 	 */
 	public function setTransactionMode($transaction_mode)
 	{
-		$this->_transmode = $transaction_mode;
-
-		if (empty($transaction_mode)) {
-			$this->_transmode = IBASE_WAIT | IBASE_REC_VERSION | IBASE_COMMITTED;
+		if (!defined('IBASE_COMMITTED')) {
+			// Extension not loaded; connecting will fail anyway
+			$this->_transmode = 0;
+			return;
 		}
 
+		if (is_string($transaction_mode) && !is_numeric($transaction_mode)) {
+			switch (strtoupper(trim($transaction_mode))) {
+				case 'REPEATABLE READ':
+					$transaction_mode = IBASE_WAIT | IBASE_CONCURRENCY;
+					break;
+				case 'SERIALIZABLE':
+					$transaction_mode = IBASE_WAIT | IBASE_CONSISTENCY;
+					break;
+				case 'READ UNCOMMITTED':
+				case 'READ COMMITTED':
+					$transaction_mode = IBASE_WAIT | IBASE_REC_VERSION | IBASE_COMMITTED;
+					break;
+				default:
+					$transaction_mode = 0;
+			}
+		}
+
+		$this->_transmode = (int)$transaction_mode;
+		if (empty($this->_transmode)) {
+			$this->_transmode = IBASE_WAIT | IBASE_REC_VERSION | IBASE_COMMITTED;
+		}
 	}
 
 	/**
@@ -323,6 +706,10 @@ class ADODB_firebird extends ADOConnection {
 			ini_set($ini, $fmt);
 		}
 
+		$this->preparedStatements = array();
+		$this->autoTransactionID = false;
+		$this->autoTransactionFailed = false;
+		$this->openResults = 0;
 		self::_linkUsage($this->_connectionID, 1);
 
 		return true;
@@ -397,13 +784,32 @@ class ADODB_firebird extends ADOConnection {
 	public function beginTrans()
 	{
 		if ($this->transOff) return true;
-		$this->transCnt += 1;
-		$this->autoCommit = false;
+		if (!$this->isConnected()) return false;
+
+		// End the autocommit transaction (it only holds SELECT work at this
+		// point, modifications are committed immediately) unless a native
+		// result set still depends on it, so that statements executed after
+		// the explicit transaction is committed run in a fresh transaction.
+		if ($this->openResults == 0) {
+			// A failed commit is reported through errorNo(); the explicit
+			// transaction is independent of the autocommit one
+			$this->_commitAutoTransaction();
+		}
+
 		/*
 		* We manage the transaction mode via fbird_trans
 		*/
 		$this->_transactionID = fbird_trans( $this->_transmode, $this->_connectionID );
-		return $this->_transactionID;
+		if (!$this->_transactionID) {
+			$this->_handleError();
+			$this->_transactionID = false;
+			return false;
+		}
+
+		$this->transCnt += 1;
+		$this->autoCommit = false;
+
+		return true;
 	}
 
 
@@ -417,7 +823,7 @@ class ADODB_firebird extends ADOConnection {
 	public function commitTrans($ok=true)
 	{
 		if (!$ok) {
-			return $this->RollbackTrans();
+			return $this->rollbackTrans();
 		}
 		if ($this->transOff) {
 			return true;
@@ -425,10 +831,16 @@ class ADODB_firebird extends ADOConnection {
 		if ($this->transCnt) {
 			$this->transCnt -= 1;
 		}
-		$ret = false;
 		$this->autoCommit = true;
-		if ($this->_transactionID) {
+		if (is_resource($this->_transactionID)) {
 			$ret = fbird_commit($this->_transactionID);
+			if (!$ret) {
+				$this->_handleError();
+			}
+		} else {
+			// No explicit transaction: end the autocommit one (unless result
+			// sets are still open on it) so that its work is final.
+			$ret = $this->_commitAutoTransaction();
 		}
 		$this->_transactionID = false;
 		return $ret;
@@ -436,7 +848,7 @@ class ADODB_firebird extends ADOConnection {
 
 	function _affectedrows()
 	{
-		return fbird_affected_rows($this->_transactionID ?: $this->_connectionID);
+		return $this->lastAffectedRows;
 	}
 
 	/**
@@ -448,16 +860,30 @@ class ADODB_firebird extends ADOConnection {
 	 */
 	public function rollbackTrans()
 	{
-		if ($this->transOff)
+		if ($this->transOff) {
 			return true;
-		if ($this->transCnt)
+		}
+		if ($this->transCnt) {
 			$this->transCnt -= 1;
-
+		}
 		$ret = false;
 		$this->autoCommit = true;
 
-		if ($this->_transactionID) {
+		if (is_resource($this->_transactionID)) {
 			$ret = fbird_rollback($this->_transactionID);
+			if (!$ret) {
+				$this->_handleError();
+			}
+		} else {
+			// No explicit transaction: roll back the autocommit one (with
+			// retain if result sets are still open on it). Committed
+			// modifications are unaffected; this discards the pending work
+			// of a failed statement whose rollback had failed, making the
+			// transaction usable again.
+			$ret = $this->_rollbackAutoTransaction();
+			if (!$ret) {
+				$this->_reportAutoTransactionFailed();
+			}
 		}
 		$this->_transactionID = false;
 
@@ -643,6 +1069,29 @@ class ADODB_firebird extends ADOConnection {
 	}
 
 	/**
+	 * Executes a statement.
+	 *
+	 * Adds to ADOConnection::execute() the failure of a result set that
+	 * ADOConnection::_Execute() materialised (and closed) itself, with
+	 * $ADODB_COUNTRECS on: an error while fetching its rows or a failed
+	 * final commit make execute() return false.
+	 *
+	 * @param string|array $sql
+	 * @param array|false  $inputarr
+	 *
+	 * @return ADORecordSet|bool
+	 */
+	public function execute($sql, $inputarr = false)
+	{
+		$this->lastResultFailed = false;
+		$rs = parent::execute($sql, $inputarr);
+		if ($rs && $this->lastResultFailed) {
+			return false;
+		}
+		return $rs;
+	}
+
+	/**
 	 * Execute a query.
 	 *
 	 * @param string|array $sql        Query to execute.
@@ -656,12 +1105,13 @@ class ADODB_firebird extends ADOConnection {
 			return false;
 		}
 
-		if (!$this->autoCommit && $this->_transactionID) {
-			$conn = $this->_transactionID;
-			$docommit = false;
-		} else {
-			$conn = $this->_connectionID;
-			$docommit = true;
+		$this->lastAffectedRows = false;
+		$this->lastResultInfo = array(false, false, false);
+
+		$explicit = !$this->autoCommit && is_resource($this->_transactionID);
+		$conn = $explicit ? $this->_transactionID : $this->_autoTransaction();
+		if (!$conn) {
+			return false;
 		}
 
 		if (is_array($sql)) {
@@ -673,31 +1123,128 @@ class ADODB_firebird extends ADOConnection {
 			$args = [$conn, $sql];
 		}
 		if (is_array($inputarr)) {
-			$args = array_merge($args, $inputarr);
+			// Firebird only supports positional parameters; drop any keys
+			$args = array_merge($args, array_values($inputarr));
 		}
 		$ret = call_user_func_array($fn, $args);
 
-		// fbird_query() and fbird_execute() return number of affected rows
-		// ADOConnection::_Execute() expects true for INSERT/UPDATE/DELETE
-		if (is_numeric($ret)) {
+		$this->_handleError();
+		if ($ret === false) {
+			return false;
+		}
+
+		// Read before the transaction is committed, which releases it
+		$this->lastAffectedRows = @fbird_affected_rows($conn);
+
+		// fbird_query() and fbird_execute() return the number of affected rows,
+		// or NULL for a RETURNING / EXECUTE PROCEDURE statement that produced
+		// no row; ADOConnection::_Execute() expects true in both cases.
+		if (is_numeric($ret) || $ret === null) {
 			$ret = true;
 		}
 
-		if ($docommit && $ret === true) {
-			fbird_commit($this->_connectionID);
+		// Statements returning rows can modify data too (INSERT/UPDATE/DELETE/
+		// MERGE ... RETURNING, EXECUTE PROCEDURE / BLOCK): everything but a
+		// SELECT is committed in autocommit mode. A block may keep modifying
+		// data while its rows are fetched (code after a SUSPEND), so the
+		// transaction is committed again when such a result set is closed.
+		$modifies = $ret === true
+			|| !$this->_isSelectStatement(is_array($sql) ? $sql[0] : $sql);
+
+		if (is_resource($ret)) {
+			// Open cursor, released in ADORecordset_firebird::_close()
+			if (!$explicit) {
+				$this->openResults++;
+			}
+			$this->lastResultInfo = array($conn, !$explicit, !$explicit && $modifies);
 		}
 
-		$this->_handleError();
+		if (!$explicit && $modifies && !$this->_commitAutoTransaction()) {
+			// The statement is not effective, report failure to the caller
+			// (error state set by _commitAutoTransaction())
+			if (is_resource($ret)) {
+				@fbird_free_result($ret);
+				if ($this->openResults > 0 && is_resource($this->autoTransactionID)) {
+					$this->openResults--;
+				}
+			}
+			$this->lastResultInfo = array(false, false, false);
+			return false;
+		}
+
 		return $ret;
 	}
 
-	// returns true or false
+	/**
+	 * Whether the statement is a SELECT (or a CTE), i.e. does not modify data.
+	 *
+	 * @param string $sql
+	 *
+	 * @return bool
+	 */
+	private function _isSelectStatement($sql)
+	{
+		// Skip leading whitespace and comments
+		return (bool)preg_match('/^\s*(?:(?:--[^\r\n]*|\/\*.*?\*\/)\s*)*(?:select|with)\b/is', (string)$sql);
+	}
+
+	/**
+	 * Closes the connection.
+	 *
+	 * The object is disconnected (and the link's user count decremented)
+	 * exactly once, before the error handler is invoked for a failed final
+	 * commit: the handler may throw, which would otherwise skip the reset of
+	 * _connectionID in ADOConnection::Close() and make a repeated Close()
+	 * decrement the count again, closing a link shared with another object.
+	 *
+	 * @return bool false if the final commit of the autocommit transaction
+	 *              failed or the link could not be closed
+	 */
 	function _close()
 	{
-		if (!$this->autoCommit) {
-			@fbird_rollback($this->_connectionID);
+		$this->preparedStatements = array();
+
+		if (!$this->isConnected()) {
+			return false;
 		}
-		return @fbird_close($this->_connectionID);
+		$link = $this->_connectionID;
+		$this->_connectionID = false;
+
+		if (is_resource($this->_transactionID)) {
+			@fbird_rollback($this->_transactionID);
+		}
+		$this->_transactionID = false;
+		$this->autoCommit = true;
+		$this->transCnt = 0;
+
+		// Make the autocommit transaction's work final (its cursors are lost);
+		// a transaction whose rollback failed is rolled back again, never
+		// committed. Whatever the outcome, drop the reference: the extension
+		// rolls back a still active transaction when its resource is freed.
+		if ($this->autoTransactionFailed) {
+			$committed = $this->_rollbackAutoTransaction(true);
+			if (!$committed) {
+				$this->_reportAutoTransactionFailed();
+			}
+		} else {
+			$committed = $this->_commitAutoTransaction(true);
+		}
+		$this->autoTransactionID = false;
+		$this->openResults = 0;
+
+		// The link is shared with other connection objects using the same
+		// connection parameters; only close it when the last one is closed.
+		$closed = true;
+		if (self::_linkUsage($link, -1) == 0) {
+			$closed = (bool)@fbird_close($link);
+		}
+
+		if (!$committed) {
+			// Last: the handler may throw
+			$this->_raiseError('CLOSE');
+			return false;
+		}
+		return $closed;
 	}
 
 	//OPN STUFF start
@@ -1197,6 +1744,29 @@ class ADORecordset_firebird extends ADORecordSet
 	 */
 	private $fieldObjectsHaveBlob = false;
 
+	/**
+	 * @var resource|false Transaction this result set was opened in
+	 */
+	private $trans = false;
+
+	/**
+	 * @var int Resource id of the autocommit transaction this result set was
+	 *          opened on, 0 if it was opened in an explicit transaction
+	 */
+	private $autoTransId = 0;
+
+	/**
+	 * @var bool Whether the statement modifies data, so that the autocommit
+	 *           transaction must be committed when the result set is closed
+	 */
+	private $commitOnClose = false;
+
+	/**
+	 * @var bool Whether fetching a row failed (as opposed to reaching the end
+	 *           of the result set)
+	 */
+	private $fetchFailed = false;
+
 
 	/**
 	 * Returns: an object containing field information.
@@ -1294,6 +1864,11 @@ class ADORecordset_firebird extends ADORecordSet
 	{
 		$this->_numOfRows = -1;
 
+		if (is_resource($this->_queryID) && $this->connection instanceof ADODB_firebird) {
+			list($this->trans, $autocommit, $this->commitOnClose) = $this->connection->_lastResultInfo();
+			$this->autoTransId = $autocommit && is_resource($this->trans) ? (int)$this->trans : 0;
+		}
+
 		/*
 		* Retrieve all of the column information first. We copy
 		* this method from oracle
@@ -1311,6 +1886,12 @@ class ADORecordset_firebird extends ADORecordSet
 	{
 		// Case conversion function for use in Closure defined below
 		$localFnCaseConv = null;
+
+		if (!is_resource($this->_queryID)) {
+			// Result set released, e.g. connection closed
+			$this->fields = false;
+			return false;
+		}
 
 		if ($this->fetchMode & ADODB_FETCH_ASSOC) {
 			// Handle either associative or fetch both
@@ -1335,6 +1916,15 @@ class ADORecordset_firebird extends ADORecordSet
 
 		if ($f === false) {
 			$this->fields = false;
+			// The extension resets its error state before fetching, so an
+			// error now means the fetch failed rather than reached the end
+			// (e.g. an exception raised by an EXECUTE BLOCK after a SUSPEND).
+			if (!$this->fetchFailed && (fbird_errmsg() !== false || fbird_errcode() !== false)) {
+				$this->fetchFailed = true;
+				if ($this->connection instanceof ADODB_firebird) {
+					$this->connection->_fetchFailed($this->sql, $this->autoTransId, $this->commitOnClose);
+				}
+			}
 			return false;
 		}
 
@@ -1423,9 +2013,37 @@ class ADORecordset_firebird extends ADORecordSet
 	}
 
 
+	/**
+	 * Releases the result set.
+	 *
+	 * For a data-modifying statement executed in autocommit mode this is
+	 * where the work done while fetching is committed, or rolled back if
+	 * fetching failed.
+	 *
+	 * @return bool false if fetching had failed or the final commit fails
+	 */
 	function _close()
 	{
-		return @fbird_free_result($this->_queryID);
+		// _queryID is false for metadata-only recordsets, and may be an
+		// already closed resource if the connection was closed first
+		$ret = true;
+		if (is_resource($this->_queryID)) {
+			$ret = (bool)@fbird_free_result($this->_queryID);
+		}
+
+		// Reset the state first: the release below may invoke an error
+		// handler that throws
+		$autoTransId = $this->autoTransId;
+		$this->autoTransId = 0;
+		$this->trans = false;
+
+		if ($autoTransId && $this->connection instanceof ADODB_firebird) {
+			$ret = $this->connection->_releaseResult(
+				$autoTransId, $this->commitOnClose, $this->fetchFailed, $this->sql
+			) && $ret;
+		}
+
+		return $ret && !$this->fetchFailed;
 	}
 
 	public function metaType($t, $len = -1, $fieldObj = false)
