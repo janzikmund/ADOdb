@@ -1050,22 +1050,96 @@ class ADODB_firebird extends ADOConnection {
 
 	/**
 	 * Prepares an SQL statement and returns a handle to use.
-	 * This is not used by bound parameters anymore
+	 *
+	 * The statement is prepared in the current transaction (the explicit one
+	 * started by beginTrans(), or this object's own transaction in
+	 * autocommit mode). Firebird statements are bound to the transaction they
+	 * were prepared in, so when that transaction ends the driver transparently
+	 * re-prepares the statement the next time it is executed. To get the full
+	 * benefit of prepared statements (a single prepare for many executions),
+	 * execute them inside an explicit transaction.
 	 *
 	 * @link https://adodb.org/dokuwiki/doku.php?id=v5:reference:connection:prepare
-	 * @todo update this function to handle prepared statements correctly
 	 *
 	 * @param string $sql The SQL to prepare.
 	 *
-	 * @return bool|array The SQL that was provided and the prepared parameters,
+	 * @return bool|array The SQL that was provided and the prepared statement,
 	 *                    or false if the preparation fails
 	 */
 	public function prepare($sql)
 	{
-		$stmt = fbird_prepare($this->_connectionID,$sql);
-		if (!$stmt)
+		$conn = $this->_currentTransaction();
+		if (!$conn) {
 			return false;
-		return array($sql,$stmt);
+		}
+		$stmt = $this->_prepareStatement($conn, $sql);
+		if (!$stmt) {
+			return false;
+		}
+		$this->preparedStatements[(int)$stmt] = array(
+			'context' => (int)$conn,
+			'stmt' => $stmt,
+		);
+		return array($sql, $stmt);
+	}
+
+	/**
+	 * Prepares a statement in the given transaction.
+	 *
+	 * @param resource $trans Transaction to prepare the statement in.
+	 * @param string   $sql   The SQL to prepare.
+	 *
+	 * @return resource|false The statement, or false if preparation failed
+	 *                        (error is available via errorNo()/errorMsg()).
+	 */
+	private function _prepareStatement($trans, $sql)
+	{
+		if (!$this->isConnected()) {
+			return false;
+		}
+
+		$stmt = @fbird_prepare($trans, $sql);
+		$this->_handleError();
+
+		return $stmt ?: false;
+	}
+
+	/**
+	 * Returns a statement resource usable in the given transaction for a
+	 * prepared statement array returned by prepare().
+	 *
+	 * Each statement returned by prepare() keeps its own identity (two
+	 * prepare() calls with the same SQL yield independent statements and
+	 * cursors); a statement is only re-prepared when the transaction it was
+	 * prepared in is not the one it is executed in.
+	 *
+	 * @param resource $trans Transaction the statement will be executed in.
+	 * @param array    $sql   Array as returned by prepare().
+	 *
+	 * @return resource|false
+	 */
+	private function _getPreparedStatement($trans, $sql)
+	{
+		$key = isset($sql[1]) ? (int)$sql[1] : 0;
+		$context = (int)$trans;
+
+		if ($key && isset($this->preparedStatements[$key])
+			&& $this->preparedStatements[$key]['context'] === $context
+			&& is_resource($this->preparedStatements[$key]['stmt'])
+		) {
+			return $this->preparedStatements[$key]['stmt'];
+		}
+
+		// Prepared in a transaction that has ended, or on another connection
+		// object: re-prepare in the current transaction (a previously
+		// re-prepared statement for this key is released).
+		$stmt = $this->_prepareStatement($trans, $sql[0]);
+		if (!$stmt) {
+			return false;
+		}
+		$this->preparedStatements[$key ?: (int)$stmt] = array('context' => $context, 'stmt' => $stmt);
+
+		return $stmt;
 	}
 
 	/**
@@ -1116,8 +1190,12 @@ class ADODB_firebird extends ADOConnection {
 
 		if (is_array($sql)) {
 			// Prepared statement
+			$stmt = $this->_getPreparedStatement($conn, $sql);
+			if (!$stmt) {
+				return false;
+			}
 			$fn = 'fbird_execute';
-			$args = [$sql[1]];
+			$args = [$stmt];
 		} else {
 			$fn = 'fbird_query';
 			$args = [$conn, $sql];
