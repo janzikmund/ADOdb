@@ -782,7 +782,21 @@ class ADODB_firebird extends ADOConnection {
 				$s = 'Firebird Dialect 3';
 				break;
 		}
-		$arr['version'] = ADOConnection::_findvers($s);
+		// Engine version is available through the SYSTEM context since Firebird 2.1
+		$version = false;
+		if ($this->isConnected()) {
+			try {
+				$version = @$this->getOne("SELECT rdb\$get_context('SYSTEM', 'ENGINE_VERSION') FROM rdb\$database");
+			} catch (Exception $e) {
+				// Query not supported, fall back to the dialect-based description
+			}
+		}
+		if ($version) {
+			$arr['version'] = trim($version);
+			$s = 'Firebird ' . $arr['version'] . ', ' . $s;
+		} else {
+			$arr['version'] = ADOConnection::_findvers($s);
+		}
 		$arr['description'] = $s;
 		return $arr;
 	}
