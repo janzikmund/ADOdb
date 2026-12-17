@@ -1541,7 +1541,11 @@ class ADODB_firebird extends ADOConnection {
 	 */
 	public function blobEncode( $blob )
 	{
-		$blobid = fbird_blob_create( $this->_connectionID);
+		$trans = $this->_currentTransaction();
+		if (!$trans) {
+			return false;
+		}
+		$blobid = fbird_blob_create($trans);
 		fbird_blob_add( $blobid, $blob );
 		return fbird_blob_close( $blobid );
 	}
@@ -1564,18 +1568,31 @@ class ADODB_firebird extends ADOConnection {
 	/**
 	 * Auto function called on read of blob to decode
 	 *
-	 * @param string $blob Value to decode
+	 * @param string        $blob  Value to decode
+	 * @param resource|null $trans Transaction the blob id was fetched in
+	 *                             (default: the current transaction)
 	 *
 	 * @return string Decoded blob
 	 */
-	public function _blobDecode($blob)
+	public function _blobDecode($blob, $trans = null)
 	{
 		if ($blob === null) {
 			return '';
 		}
 
-		$blob_data = fbird_blob_info($this->_connectionID, $blob);
-		$blobId = fbird_blob_open($this->_connectionID, $blob);
+		if (!is_resource($trans)) {
+			$trans = $this->_currentTransaction();
+			if (!$trans) {
+				return '';
+			}
+		}
+
+		$blob_data = @fbird_blob_info($trans, $blob);
+		$blobId = @fbird_blob_open($trans, $blob);
+		if (!$blob_data || !$blobId) {
+			$this->_handleError();
+			return '';
+		}
 
 		if ($blob_data[0] > $this->maxblobsize) {
 			$realBlob = fbird_blob_get($blobId, $this->maxblobsize);
@@ -1608,7 +1625,11 @@ class ADODB_firebird extends ADOConnection {
 		if ($fd === false)
 			return false;
 
-		$blob_id = fbird_blob_create($this->_connectionID);
+		$trans = $this->_currentTransaction();
+		if (!$trans) {
+			return false;
+		}
+		$blob_id = fbird_blob_create($trans);
 
 		/* fill with data */
 
@@ -1636,7 +1657,11 @@ class ADODB_firebird extends ADOConnection {
 	 */
 	public function updateBlob($table,$column,$val,$where,$blobtype='BLOB')
 	{
-		$blob_id = fbird_blob_create($this->_connectionID);
+		$trans = $this->_currentTransaction();
+		if (!$trans) {
+			return false;
+		}
+		$blob_id = fbird_blob_create($trans);
 
 		// fbird_blob_add($blob_id, $val);
 
@@ -2024,11 +2049,13 @@ class ADORecordset_firebird extends ADORecordSet
 			 * @param string|int $key
 			 * @return void
 			 */
+			$localTrans = $this->trans;
 			$rowTransform = function ($value, $key) use (
 				&$f,
 				$rtrim,
 				$localFieldObjects,
 				$localConnection,
+				$localTrans,
 				$localNumeric,
 				$localFnCaseConv,
 				$localFieldObjectIndex
@@ -2044,7 +2071,7 @@ class ADORecordset_firebird extends ADORecordSet
 
 				// As we iterate the elements check for blobs and padding
 				if ($localFieldObjects[$localKey]->type == 'BLOB') {
-					$f[$key] = $localConnection->_BlobDecode($value);
+					$f[$key] = $localConnection->_BlobDecode($value, $localTrans);
 				} else {
 					if ($rtrim && is_string($value)) {
 						$f[$key] = rtrim($value);
