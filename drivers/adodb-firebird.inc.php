@@ -32,6 +32,19 @@ class ADODB_firebird extends ADOConnection {
 	var $databaseType = "firebird";
 	var $dataProvider = "firebird";
 	var $replaceQuote = "''"; // string to use to replace quotes
+
+	/**
+	 * Output formats for DATE, TIMESTAMP and TIME columns.
+	 *
+	 * These are passed to the extension's ibase.dateformat, ibase.timestampformat
+	 * and ibase.timeformat INI settings when connecting. They are expressed using
+	 * strftime() rules, as expected by the PECL interbase extension and
+	 * php-firebird up to 5.x. php-firebird 6.1+ interprets the INI settings
+	 * using PHP date() rules instead; the driver detects this and converts the
+	 * strings automatically (see {@see ADODB_firebird::strftimeToDateFormat()}).
+	 * A format that does not contain a '%' is assumed to already use date()
+	 * rules and is passed through unchanged.
+	 */
 	var $fbird_datefmt = '%Y-%m-%d'; // For hours,mins,secs change to '%Y-%m-%d %H:%M:%S';
 	var $fmtDate = "'Y-m-d'";
 	var $fbird_timestampfmt = "%Y-%m-%d %H:%M:%S";
@@ -129,6 +142,82 @@ class ADODB_firebird extends ADOConnection {
 	}
 
 	/**
+	 * Converts a strftime()-style format string to PHP date() rules.
+	 *
+	 * php-firebird 6.1+ interprets the ibase.dateformat, ibase.timeformat and
+	 * ibase.timestampformat INI settings using date() rules (older versions of
+	 * the extension use strftime() rules). This lets the driver, and existing
+	 * code that customized the fbird_*fmt properties, keep using strftime()
+	 * syntax regardless of the extension version.
+	 *
+	 * Only specifiers with an exact date() equivalent are converted (the
+	 * space-padded %e, %k and %l become the unpadded j, G and g). Month and
+	 * day names and the AM/PM marker (%a, %A, %b, %B, %h, %p, %P) depend on
+	 * the LC_TIME locale with strftime() while date() always produces English
+	 * names, so they are only converted when the current LC_TIME locale is C,
+	 * POSIX or an English one. Specifiers without an equivalent (%j, %U, %W,
+	 * %C, %g, the locale-dependent %c, %x, %X, %r, and the %E/%O modifiers)
+	 * make the conversion fail, in which case false is returned and the caller
+	 * should switch to a date() format.
+	 *
+	 * Format strings that do not contain a '%' are returned unchanged, as they
+	 * are assumed to already follow date() rules.
+	 *
+	 * @param string $format strftime() format string.
+	 *
+	 * @return string|false date() format string, or false if the format
+	 *                      cannot be converted.
+	 */
+	public static function strftimeToDateFormat($format)
+	{
+		if (strpos($format, '%') === false) {
+			return $format;
+		}
+
+		static $map = array(
+			'Y' => 'Y', 'y' => 'y', 'G' => 'o',
+			'm' => 'm', 'd' => 'd', 'e' => 'j', 'u' => 'N', 'w' => 'w', 'V' => 'W',
+			'H' => 'H', 'k' => 'G', 'I' => 'h', 'l' => 'g', 'M' => 'i', 'S' => 's',
+			'z' => 'O', 'Z' => 'T', 's' => 'U',
+			'F' => 'Y-m-d', 'T' => 'H:i:s', 'R' => 'H:i', 'D' => 'm/d/y',
+			'n' => "\n", 't' => "\t", '%' => '%',
+		);
+		// Names, only equivalent in an English (or C/POSIX) LC_TIME locale
+		static $names = array(
+			'B' => 'F', 'b' => 'M', 'h' => 'M', 'A' => 'l', 'a' => 'D', 'p' => 'A', 'P' => 'a',
+		);
+
+		$locale = setlocale(LC_TIME, '0');
+		$englishNames = $locale === false || $locale === 'C' || $locale === 'POSIX'
+			|| preg_match('/^(C|POSIX|en)([._@-]|$)/i', $locale);
+
+		$result = '';
+		$len = strlen($format);
+		for ($i = 0; $i < $len; $i++) {
+			$ch = $format[$i];
+			if ($ch == '%') {
+				$spec = $i + 1 < $len ? $format[$i + 1] : '';
+				if (isset($map[$spec])) {
+					$result .= $map[$spec];
+				} elseif (isset($names[$spec]) && $englishNames) {
+					$result .= $names[$spec];
+				} else {
+					// No exact date() equivalent
+					return false;
+				}
+				$i++;
+			} elseif (($ch >= 'a' && $ch <= 'z') || ($ch >= 'A' && $ch <= 'Z') || $ch == '\\') {
+				// Literal letters (and backslashes) must be escaped in date() formats
+				$result .= '\\' . $ch;
+			} else {
+				$result .= $ch;
+			}
+		}
+
+		return $result;
+	}
+
+	/**
 	 * Sets the isolation level of a transaction.
 	 *
 	 * The default behavior is a more practical IBASE_WAIT | IBASE_REC_VERSION | IBASE_COMMITTED
@@ -209,9 +298,30 @@ class ADODB_firebird extends ADOConnection {
 			return false;
 		}
 
-		ini_set("ibase.timestampformat", $this->fbird_timestampfmt);
-		ini_set("ibase.dateformat", $this->fbird_datefmt);
-		ini_set("ibase.timeformat", $this->fbird_timefmt);
+		// php-firebird 6.1+ (which introduced the IBASE_PHPDATE constant) expects
+		// the format INI settings to follow PHP date() rules instead of strftime().
+		$formats = array(
+			'ibase.timestampformat' => $this->fbird_timestampfmt,
+			'ibase.dateformat' => $this->fbird_datefmt,
+			'ibase.timeformat' => $this->fbird_timefmt,
+		);
+		$useDateRules = defined('IBASE_PHPDATE');
+		foreach ($formats as $ini => $fmt) {
+			if ($useDateRules) {
+				$converted = self::strftimeToDateFormat($fmt);
+				if ($converted === false) {
+					trigger_error(
+						"ADOdb firebird: the strftime() format '$fmt' has no PHP date() equivalent;"
+						. " $ini is left at its current value ('" . ini_get($ini) . "')."
+						. " Set the corresponding fbird_*fmt property to a date() format.",
+						E_USER_WARNING
+					);
+					continue;
+				}
+				$fmt = $converted;
+			}
+			ini_set($ini, $fmt);
+		}
 
 		self::_linkUsage($this->_connectionID, 1);
 
