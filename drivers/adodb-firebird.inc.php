@@ -1805,8 +1805,9 @@ class ADODB_firebird extends ADOConnection {
 				$s .= "RIGHT('0' || TRIM(EXTRACT(MINUTE FROM $col)),2)";
 				break;
 			case 'S':
-				//$s .= "CAST((EXTRACT(SECOND FROM $col)) AS INTEGER)";
-				$s .= "RIGHT('0' || TRIM(EXTRACT(SECOND FROM $col)),2)";
+				// EXTRACT(SECOND) returns a decimal with fractions (e.g. 9.0000),
+				// FLOOR() gives the integer part (CAST AS INTEGER would round)
+				$s .= "RIGHT('0' || TRIM(FLOOR(EXTRACT(SECOND FROM $col))),2)";
 				break;
 			case 'A':
 				$s .= $this->qstr('AM');
