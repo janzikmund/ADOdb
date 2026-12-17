@@ -40,6 +40,19 @@ class ADODB_firebird extends ADOConnection {
 	var $concat_operator='||';
 	var $_transactionID;
 
+	/**
+	 * Number of ADODB_firebird objects using each link resource, indexed by
+	 * resource id.
+	 *
+	 * The extension returns the same link resource for repeated connections
+	 * with identical parameters, and php-firebird 6.x closes the link on the
+	 * first fbird_close() call regardless of how many connection objects use
+	 * it, so the link is only closed when its last user is closed.
+	 *
+	 * @var int[]
+	 */
+	private static $linkUsers = array();
+
 	public $metaTablesSQL = "SELECT LOWER(rdb\$relation_name) FROM rdb\$relations";
 	//OPN STUFF start
 
@@ -78,6 +91,41 @@ class ADODB_firebird extends ADOConnection {
 	{
 		parent::__construct();
 		$this->setTransactionMode('');
+	}
+
+	/**
+	 * Registers/unregisters a connection object using a link resource.
+	 *
+	 * @param resource $link
+	 * @param int      $delta +1 or -1
+	 *
+	 * @return int Number of connection objects still using the link
+	 */
+	private static function _linkUsage($link, $delta)
+	{
+		$id = (int)$link;
+		$count = (isset(self::$linkUsers[$id]) ? self::$linkUsers[$id] : 0) + $delta;
+		if ($count > 0) {
+			self::$linkUsers[$id] = $count;
+		} else {
+			unset(self::$linkUsers[$id]);
+			$count = 0;
+		}
+		return $count;
+	}
+
+	/**
+	 * Whether the connection is open.
+	 *
+	 * Overridden because a link closed through the extension (or by another
+	 * connection object sharing it) is still a non-empty, albeit closed,
+	 * resource; passing it to fbird_* functions throws a TypeError on PHP 8.
+	 *
+	 * @return bool
+	 */
+	public function isConnected()
+	{
+		return is_resource($this->_connectionID);
 	}
 
 	/**
@@ -164,6 +212,8 @@ class ADODB_firebird extends ADOConnection {
 		ini_set("ibase.timestampformat", $this->fbird_timestampfmt);
 		ini_set("ibase.dateformat", $this->fbird_datefmt);
 		ini_set("ibase.timeformat", $this->fbird_timefmt);
+
+		self::_linkUsage($this->_connectionID, 1);
 
 		return true;
 	}
