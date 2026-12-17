@@ -152,10 +152,13 @@ class ADODB_firebird extends ADOConnection {
 	 */
 	private static $linkUsers = array();
 
-	public $metaTablesSQL = "SELECT LOWER(rdb\$relation_name) FROM rdb\$relations";
+	/**
+	 * Returns the (trimmed, lower-cased) relation name and its type (TABLE or VIEW).
+	 */
+	public $metaTablesSQL = "SELECT TRIM(LOWER(rdb\$relation_name)), CASE WHEN rdb\$view_blr IS NULL THEN 'TABLE' ELSE 'VIEW' END FROM rdb\$relations";
 	//OPN STUFF start
 
-	var $metaColumnsSQL = "select lower(a.rdb\$field_name), a.rdb\$null_flag, a.rdb\$default_source, b.rdb\$field_length, b.rdb\$field_scale, b.rdb\$field_sub_type, b.rdb\$field_precision, b.rdb\$field_type from rdb\$relation_fields a, rdb\$fields b where a.rdb\$field_source = b.rdb\$field_name and a.rdb\$relation_name = '%s' order by a.rdb\$field_position asc";
+	var $metaColumnsSQL = "select lower(a.rdb\$field_name), a.rdb\$null_flag, a.rdb\$default_source, b.rdb\$field_length, b.rdb\$field_scale, b.rdb\$field_sub_type, b.rdb\$field_precision, b.rdb\$field_type, b.rdb\$character_length from rdb\$relation_fields a, rdb\$fields b where a.rdb\$field_source = b.rdb\$field_name and a.rdb\$relation_name = '%s' order by a.rdb\$field_position asc";
 	//OPN STUFF end
 
 	/**
@@ -1339,19 +1342,36 @@ class ADODB_firebird extends ADOConnection {
 	}
 
 	//OPN STUFF start
-	function _ConvertFieldType(&$fld, $ftype, $flen, $fscale, $fsubtype, $fprecision, $dialect3)
+	/**
+	 * Sets the type, max_length and scale of a field object from the
+	 * RDB$FIELDS system table values.
+	 *
+	 * @param ADOFieldObject $fld
+	 * @param int            $ftype      RDB$FIELD_TYPE (blr type code)
+	 * @param int            $flen       RDB$FIELD_LENGTH (bytes)
+	 * @param int            $fscale     RDB$FIELD_SCALE
+	 * @param int            $fsubtype   RDB$FIELD_SUB_TYPE
+	 * @param int            $fprecision RDB$FIELD_PRECISION
+	 * @param bool           $dialect3
+	 * @param int|null       $fcharlen   RDB$CHARACTER_LENGTH (characters)
+	 *
+	 * @return void
+	 */
+	function _ConvertFieldType(&$fld, $ftype, $flen, $fscale, $fsubtype, $fprecision, $dialect3, $fcharlen = null)
 	{
 		$fscale = abs($fscale);
 		$fld->max_length = $flen;
 		$fld->scale = null;
 		switch($ftype){
-		case 7:
-		case 8:
+		case 7:  // SMALLINT
+		case 8:  // INTEGER
+		case 16: // BIGINT
+		case 26: // INT128 (Firebird 4+)
+			$intTypes = array(7 => 'smallint', 8 => 'integer', 16 => 'bigint', 26 => 'int128');
 			if ($dialect3) {
+				// Exact numerics are stored in an integer type; the sub_type
+				// tells whether the column was declared NUMERIC or DECIMAL
 				switch($fsubtype){
-					case 0:
-						$fld->type = ($ftype == 7 ? 'smallint' : 'integer');
-						break;
 					case 1:
 						$fld->type = 'numeric';
 						$fld->max_length = $fprecision;
@@ -1362,6 +1382,9 @@ class ADODB_firebird extends ADOConnection {
 						$fld->max_length = $fprecision;
 						$fld->scale = $fscale;
 						break;
+					default:
+						$fld->type = $intTypes[$ftype];
+						break;
 				} // switch
 			} else {
 				if ($fscale !=0) {
@@ -1369,29 +1392,8 @@ class ADODB_firebird extends ADOConnection {
 					$fld->scale = $fscale;
 					$fld->max_length = ($ftype == 7 ? 4 : 9);
 				} else {
-					$fld->type = ($ftype == 7 ? 'smallint' : 'integer');
+					$fld->type = $intTypes[$ftype];
 				}
-			}
-			break;
-		case 16:
-			if ($dialect3) {
-				switch($fsubtype){
-				case 0:
-					$fld->type = 'decimal';
-					$fld->max_length = 18;
-					$fld->scale = 0;
-					break;
-				case 1:
-					$fld->type = 'numeric';
-					$fld->max_length = $fprecision;
-					$fld->scale = $fscale;
-					break;
-				case 2:
-					$fld->type = 'decimal';
-					$fld->max_length = $fprecision;
-					$fld->scale = $fscale;
-					break;
-				} // switch
 			}
 			break;
 		case 10:
@@ -1399,6 +1401,21 @@ class ADODB_firebird extends ADOConnection {
 			break;
 		case 14:
 			$fld->type = 'char';
+			if ($fcharlen) {
+				$fld->max_length = $fcharlen;
+			}
+			break;
+		case 23: // BOOLEAN (Firebird 3+)
+			$fld->type = 'boolean';
+			$fld->max_length = 1;
+			break;
+		case 24: // DECFLOAT(16) (Firebird 4+)
+			$fld->type = 'decfloat';
+			$fld->max_length = 16;
+			break;
+		case 25: // DECFLOAT(34) (Firebird 4+)
+			$fld->type = 'decfloat';
+			$fld->max_length = 34;
 			break;
 		case 27:
 			if ($fscale !=0) {
@@ -1408,6 +1425,12 @@ class ADODB_firebird extends ADOConnection {
 			} else {
 				$fld->type = 'double';
 			}
+			break;
+		case 28: // Firebird 4+
+			$fld->type = 'time with time zone';
+			break;
+		case 29: // Firebird 4+
+			$fld->type = 'timestamp with time zone';
 			break;
 		case 35:
 			if ($dialect3) {
@@ -1424,13 +1447,23 @@ class ADODB_firebird extends ADOConnection {
 			break;
 		case 37:
 			$fld->type = 'varchar';
+			if ($fcharlen) {
+				$fld->max_length = $fcharlen;
+			}
 			break;
 		case 40:
 			$fld->type = 'cstring';
+			if ($fcharlen) {
+				$fld->max_length = $fcharlen;
+			}
 			break;
 		case 261:
 			$fld->type = 'blob';
 			$fld->max_length = -1;
+			break;
+		default:
+			// Unknown type: report the raw type code rather than nothing
+			$fld->type = 'type' . (int)$ftype;
 			break;
 		} // switch
 	}
@@ -1452,9 +1485,15 @@ class ADODB_firebird extends ADOConnection {
 
 		$save = $ADODB_FETCH_MODE;
 		$ADODB_FETCH_MODE = ADODB_FETCH_NUM;
+		if ($this->fetchMode !== false) {
+			$savem = $this->SetFetchMode(false);
+		}
 
 		$rs = $this->execute(sprintf($this->metaColumnsSQL,strtoupper($table)));
 
+		if (isset($savem)) {
+			$this->SetFetchMode($savem);
+		}
 		$ADODB_FETCH_MODE = $save;
 
 		if ($rs === false) {
@@ -1471,7 +1510,8 @@ class ADODB_firebird extends ADOConnection {
 			//OPN STUFF start
 				//print_r($rs->fields);
 			$this->_ConvertFieldType(
-				$fld, $rs->fields[7], $rs->fields[3], $rs->fields[4], $rs->fields[5], $rs->fields[6], $dialect3);
+				$fld, $rs->fields[7], $rs->fields[3], $rs->fields[4], $rs->fields[5], $rs->fields[6], $dialect3,
+				isset($rs->fields[8]) ? $rs->fields[8] : null);
 			if (isset($rs->fields[1]) && $rs->fields[1]) {
 				$fld->not_null = true;
 			}
@@ -1482,7 +1522,11 @@ class ADODB_firebird extends ADOConnection {
 				switch ($fld->type) {
 					case 'smallint':
 					case 'integer':
+					case 'bigint':
 						$fld->default_value = (int)$d;
+						break;
+					case 'boolean':
+						$fld->default_value = strtoupper(trim($d)) === 'TRUE';
 						break;
 					case 'char':
 					case 'blob':
@@ -1529,17 +1573,23 @@ class ADODB_firebird extends ADOConnection {
 	public function metaTables($ttype = false, $showSchema = false, $mask = false)
 	{
 		$save = $this->metaTablesSQL;
+		$where = array();
+
+		// Firebird has no schemas; a truthy $showSchema includes system relations
 		if (!$showSchema) {
-			$this->metaTablesSQL .= " WHERE (rdb\$relation_name NOT LIKE 'RDB\$%' AND rdb\$relation_name NOT LIKE 'MON\$%' AND rdb\$relation_name NOT LIKE 'SEC\$%')";
-		} elseif (is_string($showSchema)) {
-			$this->metaTablesSQL .= $this->qstr($showSchema);
+			$where[] = "COALESCE(rdb\$system_flag, 0) = 0";
 		}
 
 		if ($mask) {
-			$mask = $this->qstr($mask);
-			$this->metaTablesSQL .= " AND table_name LIKE $mask";
+			$where[] = "LOWER(rdb\$relation_name) LIKE " . $this->qstr(strtolower($mask));
 		}
-		$ret = ADOConnection::metaTables($ttype,$showSchema);
+
+		if ($where) {
+			$this->metaTablesSQL .= ' WHERE ' . implode(' AND ', $where);
+		}
+		$this->metaTablesSQL .= ' ORDER BY 1';
+
+		$ret = ADOConnection::metaTables($ttype, $showSchema);
 
 		$this->metaTablesSQL = $save;
 		return $ret;
@@ -2178,8 +2228,11 @@ class ADORecordset_firebird extends ADORecordSet
 			return $this->connection->customActualTypes[$t];
 		}
 
+		// Type names as reported by fbird_field_info() and the datadict;
+		// numeric types with a scale are reported as NUMERIC(p,s)
 		switch ($t) {
 			case 'CHAR':
+			case 'CSTRING':
 				return 'C';
 
 			case 'TEXT':
@@ -2192,18 +2245,36 @@ class ADORecordset_firebird extends ADORecordSet
 			case 'BLOB':
 				return 'B';
 
-			case 'TIMESTAMP':
 			case 'DATE':
 				return 'D';
-			case 'TIME':
-				return 'T';
-			//case 'T': return 'T';
 
-			//case 'L': return 'L';
+			case 'TIMESTAMP':
+			case 'TIMESTAMP WITH TIME ZONE':
+			case 'EXTENDED TIMESTAMP WITH TIME ZONE':
+			case 'TIME':
+			case 'TIME WITH TIME ZONE':
+			case 'EXTENDED TIME WITH TIME ZONE':
+				return 'T';
+
+			case 'BOOLEAN':
+				return 'L';
+
+			// Too large for PHP integers, returned as strings by the extension
+			case 'INT128':
+			case 'DECFLOAT':
+			case 'DECFLOAT(16)':
+			case 'DECFLOAT(34)':
+				return 'N';
+
 			case 'INT':
 			case 'SHORT':
+			case 'SMALLINT':
 			case 'INTEGER':
+			case 'BIGINT':
+			case 'INT64':
 				return 'I';
+
+			// INT128, DECFLOAT, FLOAT, DOUBLE PRECISION, NUMERIC(p,s), DECIMAL...
 			default:
 				return ADODB_DEFAULT_METATYPE;
 		}
